@@ -1,217 +1,172 @@
-"""Corollary 4.4. Check all band endpoints, counts, and exact solution witnesses."""
-from bisect import bisect_left
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+"""Corollary 4.4. Verify the finite search for a + b = c with a <= b.
+
+Write a = x^r, b = y^s and c = z^t. The executable enumerates powers in
+dyadic bands of c. Python checks coverage, counts and the exact equalities.
+"""
+
 from functools import lru_cache
 from math import gcd, isqrt
-import json
-import subprocess
-from time import monotonic
 
-from .local_volumes import ln
+from .rational_bounds import ln
+from .search_workers import run_bands
 
-COUNTERS = ('c_values', 'pairs', 'parity', 'residue1', 'residue2', 'exact', 'primitive')
+COUNTERS = ("c_values", "pairs", "parity", "residue1", "residue2", "exact", "primitive")
 
 
 @lru_cache(maxsize=100_000)
-def iroot(n, d):
-    low, high = 0, 1 << ((n.bit_length()+d-1)//d)
-    while low+1 < high:
-        mid = (low+high)//2
+def iroot(n: int, d: int) -> int:
+    """Return the floor of the d-th root of a nonnegative integer n."""
+    # A strict upper bound follows from n < 2^bit_length(n).
+    low = 0
+    high = 1 << ((n.bit_length() + d - 1) // d)
+    while low + 1 < high:
+        mid = (low + high) // 2
         if mid**d <= n:
             low = mid
         else:
             high = mid
-    return high if high**d <= n else low
+    return low
 
 
 @lru_cache(maxsize=100_000)
-def primitive_bases(n):
-    # Unique maximal exponent decomposition n = a^d with a not a perfect power.
+def primitive_bases(n: int) -> int:
+    """Count integers from 2 to n that are not perfect powers."""
     if n < 2:
         return 0
-    return n-1-sum(primitive_bases(iroot(n,d)) for d in range(2, n.bit_length()))
+    # Every integer >= 2 has a unique representation base^d with base
+    # not itself a perfect power. Remove exactly those with d >= 2.
+    return n - 1 - count_powers(n, 2)
 
 
-def count_powers(n, m):
-    return sum(primitive_bases(iroot(n,d)) for d in range(m, n.bit_length()))
+def count_powers(n: int, m: int) -> int:
+    """Count distinct powers <= n with maximal exponent at least m."""
+    return sum(primitive_bases(iroot(n, d)) for d in range(m, n.bit_length()))
 
 
-def band_order(bands, h):
-    """Start a sample across the range, then prioritize the two costly regions."""
-    first, last = bands[0], bands[-1]
-    # Pair enumeration peaks near c^3 = 2^h. The highest bands contain
-    # many c-values even when there are few admissible pairs.
-    peak = min(last, max(first, h // 3))
-    sample_step = max(1, len(bands) // 12)
-    sample = dict.fromkeys([peak, max(first, last-1), *bands[::sample_step], last])
-    yield from sample
-    remaining = (j for j in bands if j not in sample)
-    yield from sorted(remaining, key=lambda j: min(abs(j-peak), last-j))
+def _largest_c(minimum: int, limit: int) -> int:
+    # a >= minimum and b >= c/2 imply minimum * c^2 <= 2abc <= 2 * limit.
+    return isqrt(2 * limit // minimum)
 
 
-def remaining_time(bands, durations, started, workers, now):
-    """Estimate remaining wall time by interpolating measured band times."""
-    def interpolate(j, times, indices):
-        i = bisect_left(indices, j)
-        left = indices[max(0, i-1)]
-        right = indices[min(i, len(indices)-1)]
-        if left == right:
-            return times[left]
-        return times[left] + (times[right]-times[left]) * (j-left) / (right-left)
+def _check_band(record, lower, upper, m, limit):
+    """Check the interval, the number of c-values and all surviving witnesses."""
+    band = record["band"]
+    assert (record["first"], record["last"]) == (lower, upper), band
+    expected = count_powers(upper, m) - count_powers(lower - 1, m)
+    assert record["c_values"] == expected, band
 
-    measured = sorted(durations)
-    # An unfinished heavy band has already consumed at least its elapsed time.
-    # Include that lower bound when estimating the cost of nearby bands.
-    samples = durations.copy()
-    for j, start in started.items():
-        samples[j] = max(now-start, interpolate(j, durations, measured))
-    indices = sorted(samples)
-    remaining = []
-    for j in bands:
-        if j not in durations:
-            spent = now-started[j] if j in started else 0
-            estimate = interpolate(j, samples, indices)
-            remaining.append(max(0, estimate-spent))
-    if not remaining:
-        return 0
-    return max(max(remaining), sum(remaining)/workers)
+    # One c can yield many pairs. From the pair count onwards every
+    # successive test can only discard candidates.
+    counts = [record[key] for key in COUNTERS[1:]]
+    assert all(type(value) is int and value >= 0 for value in counts), band
+    assert counts == sorted(counts, reverse=True), band
+    assert record["exact"] == len(record["witnesses"]), band
 
-
-def read_band(process, band):
-    process.stdin.write(f'{band}\n')
-    process.stdin.flush()
-    line = process.stdout.readline()
-    if not line:
-        raise RuntimeError(f'search worker stopped in band {band}')
-    record = json.loads(line)
-    if record['band'] != band:
-        raise ValueError(f'unexpected band {record["band"]}, expected {band}')
-    return record
-
-
-def stop_worker(process):
-    if process.poll() is None:
-        process.kill()
-
-
-def run_bands(exe, m, h, bands, workers, progress):
-    order = list(band_order(bands, h))
-    pending = iter(order)
-    durations, started, active = {}, {}, {}
-    records = []
-    begin = monotonic()
-    last_update = begin
-    if progress:
-        progress(f'Fermat | {workers} workers | 0/{len(bands)} bands | elapsed 0s | ETA estimating')
-    with ThreadPoolExecutor(workers) as pool, ExitStack() as stack:
-        processes = []
-        for _ in range(workers):
-            process = stack.enter_context(subprocess.Popen(
-                [str(exe), str(m), str(h)], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, text=True))
-            stack.callback(stop_worker, process)
-            processes.append(process)
-
-        def assign(process):
-            band = next(pending, None)
-            if band is not None:
-                started[band] = monotonic()
-                active[pool.submit(read_band, process, band)] = (process, band)
-
-        for process in processes:
-            assign(process)
-        while active:
-            done, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
-            for future in done:
-                process, band = active.pop(future)
-                records.append(future.result())
-                durations[band] = monotonic() - started.pop(band)
-                assign(process)
-            now = monotonic()
-            if progress and (not active or now-last_update >= 1):
-                eta = 'estimating'
-                if not active:
-                    eta = '0s'
-                elif len(durations) >= min(8, len(bands)) and now-begin >= 5:
-                    seconds = remaining_time(bands, durations, started, workers, now)
-                    eta = f'~{max(1, round(seconds))}s'
-                count = len(records)
-                filled = 10*count // len(bands)
-                bar = '#' * filled + '-' * (10-filled)
-                progress(f'Fermat | {workers} workers | [{bar}] {count}/{len(bands)} bands '
-                         f'({100*count//len(bands)}%) | elapsed {now-begin:.0f}s | ETA {eta}',
-                         final=not active)
-                last_update = now
-        for process in processes:
-            process.stdin.close()
-            if process.wait():
-                raise RuntimeError(f'search worker exited with status {process.returncode}')
-    return sorted(records, key=lambda r: r['band'])
+    seen = set()
+    primitive = 0
+    for x, r, y, s, z, t in record["witnesses"]:
+        assert min(x, y, z) >= 2 and min(r, s, t) >= m, band
+        a, b, c = x**r, y**s, z**t
+        assert a <= b and a + b == c, band
+        assert lower <= c <= upper and a * b * c <= limit, band
+        assert (b, c) not in seen, band
+        seen.add((b, c))
+        if gcd(b, c) == 1:
+            primitive += 1
+    assert record["primitive"] == primitive, band
 
 
 def scan(exe, m, h, jobs, progress=None):
-    D, limit = 2**m, 2**h-1
-    last = isqrt(limit//(D//2))
-    bands = list(range((2*D).bit_length()-1, last.bit_length()))
+    """Run and verify every band for exponents >= m and product < 2^h."""
+    minimum = 2**m
+    limit = 2**h - 1
+    last = _largest_c(minimum, limit)
+
+    # Band j covers 2^j <= c < 2^(j+1). Since c >= 2 * minimum, start at m+1.
+    bands = list(range(m + 1, last.bit_length()))
     records = run_bands(exe, m, h, bands, min(jobs, len(bands)), progress)
-    assert [r['band'] for r in records] == bands
-    for j, r in zip(bands, records):
-        lo, hi = max(2*D, 2**j), min(last, 2**(j+1)-1)
-        assert (r['first'], r['last']) == (lo, hi)
-        assert r['c_values'] == count_powers(hi,m)-count_powers(lo-1,m), j
-        chain = [r[key] for key in COUNTERS[1:]]
-        assert all(type(v) is int and v >= 0 for v in chain)
-        assert chain == sorted(chain, reverse=True) and r['exact'] == len(r['witnesses'])
-        primitive = 0
-        distinct = set()
-        for x,r0,y,s,z,t in r['witnesses']:
-            A, B, C = x**r0, y**s, z**t
-            assert min(x,y,z) >= 2 and min(r0,s,t) >= m
-            assert A <= B and A+B == C and lo <= C <= hi and A*B*C <= limit
-            assert (B,C) not in distinct
-            distinct.add((B,C))
-            primitive += gcd(B,C) == 1
-        assert r['primitive'] == primitive
+    assert [record["band"] for record in records] == bands
+    for j, record in zip(bands, records):
+        upper = min(last, 2 ** (j + 1) - 1)
+        _check_band(record, 2**j, upper, m, limit)
     return records
 
 
 def small_control(exe):
-    """Same executable, compared with base-first Python exhaustion including solutions."""
+    """Compare the executable with direct enumeration at m = 2 and h = 18."""
     m, h = 2, 18
-    D, limit = 2**m, 2**h-1
-    last = isqrt(limit//(D//2))
+    minimum = 2**m
+    limit = 2**h - 1
+    last = _largest_c(minimum, limit)
     powers = set()
-    for base in range(2, isqrt(last)+1):
+    for base in range(2, isqrt(last) + 1):
         value = base**m
         while value <= last:
             powers.add(value)
             value *= base
-    pairs, hits = 0, set()
+
+    # Count candidate pairs before filtering, then test every difference.
+    pairs = 0
+    hits = set()
     for c in powers:
         for b in powers:
-            a = c-b
-            if D <= a <= b and a*b*c <= limit:
+            a = c - b
+            if minimum <= a <= b and a * b * c <= limit:
                 pairs += 1
-                if a in powers and gcd(b,c) == 1:
-                    hits.add((a,b,c))
-    records = scan(exe,m,h,1)
-    found = {(x**r,y**s,z**t) for row in records for x,r,y,s,z,t in row['witnesses'] if gcd(y,z) == 1}
-    assert (9,16,25) in found and found == hits
-    assert sum(r['primitive'] for r in records) == len(hits)
-    assert sum(r['pairs'] for r in records) == pairs
-    return dict(min_exponent=m, height_bits=h, pairs=pairs, primitive=sorted(map(list,hits)))
+                if a in powers and gcd(b, c) == 1:
+                    hits.add((a, b, c))
+
+    records = scan(exe, m, h, jobs=1)
+    found = {
+        (x**r, y**s, z**t)
+        for record in records
+        for x, r, y, s, z, t in record["witnesses"]
+        if gcd(y, z) == 1
+    }
+    assert (9, 16, 25) in found and found == hits
+    assert sum(record["primitive"] for record in records) == len(hits)
+    assert sum(record["pairs"] for record in records) == pairs
+    return {
+        "min_exponent": m,
+        "height_bits": h,
+        "pairs": pairs,
+        "primitive": sorted(map(list, hits)),
+    }
 
 
 def verify(exe, jobs, progress=None):
-    assert 364 < 527*ln(2)[0]  # e^364 < 2^527
+    """Check Corollary 4.4 and return the JSON summary and per-band records."""
+    m, h = 9, 527
+    assert 364 < h * ln(2)[0]  # Theorem 4.2 gives abc < exp(364) < 2^h.
     control = small_control(exe)
-    records = scan(exe,9,527,jobs,progress)
-    totals = {name:sum(r[name] for r in records) for name in COUNTERS}
-    if totals['primitive']:
-        raise ValueError(f"Primitive triple in band(s) {[r['band'] for r in records if r['primitive']]}")
-    witnesses = [dict(band=r['band'], x=x, r=d, y=y, s=s, z=z, t=t, gcd_BC=gcd(y**s,z**t))
-                 for r in records for x,d,y,s,z,t in r['witnesses']]
-    summary = dict(min_exponent=9, height_bits=527, product_max=2**527-1,
-                   bands=len(records), counts=totals, exact_witnesses=witnesses, small_control=control)
+    records = scan(exe, m, h, jobs, progress)
+
+    totals = {name: sum(record[name] for record in records) for name in COUNTERS}
+    if totals["primitive"]:
+        bands = [record["band"] for record in records if record["primitive"]]
+        raise ValueError(f"Primitive triple in band(s) {bands}")
+
+    witnesses = [
+        {
+            "band": record["band"],
+            "x": x,
+            "r": r,
+            "y": y,
+            "s": s,
+            "z": z,
+            "t": t,
+            "gcd_BC": gcd(y**s, z**t),
+        }
+        for record in records
+        for x, r, y, s, z, t in record["witnesses"]
+    ]
+    summary = {
+        "min_exponent": m,
+        "height_bits": h,
+        "product_max": 2**h - 1,
+        "bands": len(records),
+        "counts": totals,
+        "exact_witnesses": witnesses,
+        "small_control": control,
+    }
     return summary, records

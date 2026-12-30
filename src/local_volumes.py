@@ -1,131 +1,125 @@
-"""Corollary 1.13 and Proposition 2.7. All interval endpoints are rational."""
-from decimal import Context, Decimal, ROUND_HALF_EVEN
-from fractions import Fraction as Q
+"""Compute the two volumes in Proposition 2.7 and Remark 2.7.1.
+
+Corollary 1.13 gives the local coefficients B_0, B_1 and B_2. Only log(p)
+and log(pi) require interval bounds. All other calculations are exact.
+"""
+
+from fractions import Fraction
 from functools import cache
-from math import ceil, floor, isqrt
+from math import isqrt
 
-if not __debug__:
-    raise RuntimeError("Use Python without -O or -OO so all proof checks execute.")
-
-ARITH = Context(prec=48, rounding=ROUND_HALF_EVEN)
+from .rational_bounds import LOG_PI, Interval, add, ln, printed, scale
 
 
-def outward(x, function, upper):
-    """Bound a monotone function: enclose the input conversion and the output."""
-    x = Q(x)
-    step = ARITH.next_plus if upper else ARITH.next_minus
-    arg = step(ARITH.divide(Decimal(x.numerator), Decimal(x.denominator)))
-    return Q(step(getattr(ARITH, function)(arg)))
+def prime(n: int) -> bool:
+    """Test primality by trial division for the small volume tables."""
+    return n >= 2 and all(n % d for d in range(2, isqrt(n) + 1))
 
 
-@cache
-def ln(x):
-    return outward(x, 'ln', False), outward(x, 'ln', True)
-
-
-def scale(c, interval):
-    a, b = (c * x for x in interval)
-    return min(a, b), max(a, b)
-
-
-def add(*intervals):
-    return tuple(sum((i[j] for i in intervals), Q(0)) for j in (0, 1))
-
-
-def decimal_bound(x, digits, upper):
-    """Print one endpoint, rounded outwards with integer arithmetic."""
-    unit = 10**digits
-    numerator = (ceil if upper else floor)(x * unit)
-    whole, frac = divmod(abs(numerator), unit)
-    return f"{'-' if numerator < 0 else ''}{whole}.{frac:0{digits}d}"
-
-
-def printed(interval, digits=12):
-    return [decimal_bound(interval[0], digits, False),
-            decimal_bound(interval[1], digits, True)]
-
-
-def arctan_reciprocal(q):
-    # Adjacent partial sums of the alternating series bracket arctan(1/q).
-    x = Q(1, q)
-    a = sum((-1)**j * x**(2*j+1) / (2*j+1) for j in range(39))
-    b = a - x**79 / 79
-    return b, a
-
-
-PI = add(scale(16, arctan_reciprocal(5)), scale(-4, arctan_reciprocal(239)))
-LOG_PI = ln(PI[0])[0], ln(PI[1])[1]
-
-
-def prime(n):
-    return n >= 2 and all(n % d for d in range(2, isqrt(n)+1))
-
-
-def states(ell, p, restricted):
-    """Pairs (e,delta) in the dataset; delta=1 indicates multiplicative reduction."""
+def ramification_indices(
+    ell: int, p: int, restricted: bool = False
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return the good and multiplicative indices at p, in that order."""
     if p == 2:
-        good = [2] if restricted else [e for e in range(2, 49, 2) if 48 % e == 0]
-        bad = [2, 6, 2*ell, 6*ell]
-    elif p == 3:
-        good, bad = [2, 6, 8], [2, 6, 2*ell, 6*ell]
-    elif p == ell:
-        good = [ell-1, ell*(ell-1), ell*ell-1]
-        bad = [ell-1, ell*(ell-1)]
+        # Remark 2.7.1 changes only the good indices at 2.
+        good = (2,) if restricted else (2, 4, 6, 8, 12, 16, 24, 48)
+        return good, (2, 6, 2 * ell, 6 * ell)
+    if p == 3:
+        return (2, 6, 8), (2, 6, 2 * ell, 6 * ell)
+    if p == ell:
+        t = ell - 1
+        good = (t, ell * t, ell**2 - 1)
+        multiplicative = (t, ell * t)
         if ell % 3 == 2:
-            bad.extend([3*(ell-1), 3*ell*(ell-1)])
-    else:
-        good, bad = [1], [1, 3, ell, 3*ell]
-    return [(e, 0) for e in good] + [(e, 1) for e in bad]
+            multiplicative += (3 * t, 3 * ell * t)
+        return good, multiplicative
+    return (1,), (1, 3, ell, 3 * ell)
 
 
-def local_coefficient(ell, p, e, delta):
-    """B1 of Corollary 1.13. The three numerators a,b,d below have denominator e."""
-    half = (ell-1)//2
-    rem, vp = e, 0
-    while rem % p == 0:
-        vp += 1
-        rem //= p
-    a = ceil(Q(e+1, p-1))
-    d = e-1+e*vp
-    n, pn = 0, 1
-    while (p-1)*pn < e:        # successive differences of n - p^n/e
+def states(ell: int, p: int, restricted: bool) -> list[tuple[int, int]]:
+    """List admissible pairs (e, delta), with delta = 1 for multiplicative reduction."""
+    good, multiplicative = ramification_indices(ell, p, restricted)
+    return [(e, 0) for e in good] + [(e, 1) for e in multiplicative]
+
+
+def local_parameters(p: int, e: int) -> tuple[int, int, int]:
+    """Return e*d_p(e), e*a_p(e), e*b_p(e) as integers (Corollary 1.13)."""
+    remaining = e
+    valuation = 0
+    while remaining % p == 0:
+        valuation += 1
+        remaining //= p
+    d_scaled = e - 1 + e * valuation
+    a_scaled = 1 + e // (p - 1)  # ceil((e + 1) / (p - 1))
+
+    # The successive differences e - (p - 1)*p^n of n*e - p^n decrease.
+    # Stop at the first n where the next term cannot be larger.
+    n, power = 0, 1
+    while (p - 1) * power < e:
         n += 1
-        pn *= p
-    b = n*e-pn
-    total = 0
-    for j in range(1, half+1):
-        first = -(-(j*d+(j+1)*a)//e)
-        second = (j+1)*(2 if p == 2 else 1)
-        total += e*max(first, second)+(j+1)*b
-    ell0 = ell if e % ell == 0 else 1
-    return Q(4*total, e*(ell+5)*half)-delta*(1-Q(1, 3*ell0))
+        power *= p
+    b_scaled = n * e - power
+    return d_scaled, a_scaled, b_scaled
 
 
-def alpha(ell):
-    return Q(20*ell+28, ell*ell+ell-12)
+def local_coefficient(ell: int, p: int, e: int, delta: int) -> Fraction:
+    """Compute B_1(p, e, delta) for the fixed base index 3."""
+    d_scaled, a_scaled, b_scaled = local_parameters(p, e)
+    half = (ell - 1) // 2
+    vp_2p = 2 if p == 2 else 1
+
+    # Sum e * B_0(p, e, j) at this fixed e before taking a maximum over e.
+    total_scaled = 0
+    for j in range(1, half + 1):
+        numerator = j * d_scaled + (j + 1) * a_scaled
+        ceiling = (numerator + e - 1) // e
+        larger = max(ceiling, (j + 1) * vp_2p)
+        total_scaled += e * larger + (j + 1) * b_scaled
+
+    mean_term = Fraction(4 * total_scaled, e * (ell + 5) * half)
+    ell_zero = ell if e % ell == 0 else 1
+    correction = delta * (1 - Fraction(1, 3 * ell_zero))
+    return mean_term - correction
+
+
+def alpha(ell: int) -> Fraction:
+    """Return the coefficient alpha_ell in Proposition 2.7."""
+    return Fraction(20 * ell + 28, ell**2 + ell - 12)
 
 
 @cache
-def volume(ell, restricted):
+def volume(ell: int, restricted: bool) -> tuple[Interval, int]:
+    """Enclose Vol(R_ell) and count the admissible pairs tested across primes."""
     if not prime(ell) or ell < 11:
-        raise ValueError(f'inadmissible auxiliary prime {ell}')
+        raise ValueError(f"inadmissible auxiliary prime {ell}")
+
     terms = [LOG_PI]
-    count = 0
-    for p in range(2, 3*ell+2):
-        if prime(p):
-            pairs = states(ell, p, restricted)
-            coefficient = max(local_coefficient(ell, p, e, delta) for e, delta in pairs)
-            terms.append(scale(coefficient, ln(p)))
-            count += len(pairs)
-    bounds = scale(Q(ell*ell+5*ell, ell*ell+ell-12), add(*terms))
-    return tuple(max(Q(0), x) for x in bounds), count
+    state_count = 0
+    # Outside this prime range, Corollary 1.13 gives B_2(p) = 0.
+    for p in filter(prime, range(2, 3 * ell + 2)):
+        pairs = states(ell, p, restricted)
+        b2 = max(local_coefficient(ell, p, e, delta) for e, delta in pairs)
+        terms.append(scale(b2, ln(p)))
+        state_count += len(pairs)
+
+    factor = Fraction(ell**2 + 5 * ell, ell**2 + ell - 12)
+    low, high = scale(factor, add(*terms))
+    return (max(Fraction(0), low), max(Fraction(0), high)), state_count
 
 
-def table():
-    result = []
+def table() -> list[dict]:
+    """Compute both datasets for each auxiliary prime from 11 through 113."""
+    rows = []
     for ell in filter(prime, range(11, 114)):
-        general, count = volume(ell, False)
-        restricted, count_r = volume(ell, True)
-        result.append(dict(ell=ell, general=printed(general), restricted=printed(restricted),
-                           general_states=count, restricted_states=count_r))
-    return result
+        general, count = volume(ell, restricted=False)
+        restricted, restricted_count = volume(ell, restricted=True)
+        rows.append(
+            {
+                "ell": ell,
+                "general": printed(general),
+                "restricted": printed(restricted),
+                "general_states": count,
+                "restricted_states": restricted_count,
+            }
+        )
+    return rows
